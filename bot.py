@@ -1,234 +1,354 @@
 import asyncio
-import os
-import yt_dlp
-import uuid
-import subprocess
-import math
 import logging
-from aiogram import Bot, Dispatcher, F
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    FSInputFile,
-)
+import os
+import re
+import subprocess
+import time
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, types
+from aiogram.enums import ParseMode
+from aiogram.filters import CommandStart
+from aiogram.types import FSInputFile, Message
 from dotenv import load_dotenv
+from flask import Flask
+
+# Загрузка переменных окружения из .env файла
+load_dotenv()
+
+# Инициализация Flask приложения
+app = Flask(__name__)
+
+# Обработчик для корневого URL, чтобы Render видел, что сервер работает
+@app.route("/")
+def hello_world():
+    return "Bot is alive!"
+
+# Запуск Flask приложения в отдельном потоке
+def run_flask():
+    port = int(os.environ.get("PORT", 10000)) # Используем порт из переменной окружения или 10000
+    app.run(host=\'0.0.0.0\', port=port)
 
 # Настройка логирования
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-load_dotenv()
+# Инициализация бота и диспетчера
+TOKEN = os.getenv(\'BOT_TOKEN\')
+if not TOKEN:
+    logging.error("BOT_TOKEN не найден в переменных окружения. Убедитесь, что он установлен.")
+    exit(1)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN not found in .env file")
-
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(TOKEN, parse_mode=ParseMode.HTML)
 dp = Dispatcher()
 
-DOWNLOAD_PATH = "downloads"
-os.makedirs(DOWNLOAD_PATH, exist_ok=True)
+# Папка для временных файлов
+DOWNLOAD_DIR = \'downloads\'
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-user_links = {}
+# Максимальный размер файла для Telegram (50 МБ)
+MAX_FILE_SIZE_MB = 48  # Чуть меньше 50, чтобы избежать проблем с кодировкой и метаданными
+MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 
-# Telegram Bot API limit for uploading files
-MAX_FILE_SIZE = 48 * 1024 * 1024  # 48 MB (с запасом)
+# --- Вспомогательные функции ---
 
 def get_video_info(url):
-    ydl_opts = {
-        "quiet": True,
-        "noplaylist": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    
+    try:
+        command = [\'yt-dlp\', \'--dump-json\', url]
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        import json # Импортируем здесь, чтобы избежать циклической зависимости с Flask
+        return json.loads(result.stdout)
+    except subprocess.CalledProcessError as e:
+        logging.error(f"Ошибка при получении информации о видео: {e.stderr}")
+        return None
+    except json.JSONDecodeError:
+        logging.error("Не удалось декодировать JSON из yt-dlp.")
+        return None
+
+def get_available_formats(info):
     formats = []
-    # Фильтруем форматы: только видео с аудио (или комбинированные) в mp4
-    for f in info.get("formats", []):
-        if f.get("vcodec") != "none" and f.get("height"):
-            resolution = f"{f["height"]}p"
-            formats.append({
-                "format_id": f["format_id"],
-                "resolution": resolution,
-                "ext": f.get("ext", "mp4"),
-                "filesize": f.get("filesize") or f.get("filesize_approx")
-            })
+    for f in info.get(\'formats\', []):
+        if f.get(\'vcodec\') != \'none\' and f.get(\'acodec\') != \'none\' and f.get(\'ext\') == \'mp4\':
+            filesize = f.get(\'filesize\') or f.get(\'filesize_approx\')
+            if filesize:
+                formats.append({
+                    \'format_id\': f[\'format_id\'],
+                    \'resolution\': f.get(\'resolution\', f.get(\'height\', \'N/A\')), # Используем resolution или height
+                    \'filesize\': filesize,
+                    \'url\': f[\'url\']
+                })
+        elif f.get(\'acodec\') != \'none\' and f.get(\'vcodec\') == \'none\' and f.get(\'ext\') == \'m4a\':
+            filesize = f.get(\'filesize\') or f.get(\'filesize_approx\')
+            if filesize:
+                formats.append({
+                    \'format_id\': f[\'format_id\'],
+                    \'resolution\': \'audio\',
+                    \'filesize\': filesize,
+                    \'url\': f[\'url\']
+                })
+    # Сортируем по размеру файла (от меньшего к большему) и разрешению
+    formats.sort(key=lambda x: (x[\'filesize\'] if x[\'filesize\'] else float(\'inf\'), x[\'resolution\']), reverse=True)
+    return formats
 
-    # Убираем дубликаты разрешений, оставляя лучший filesize
-    unique = {}
-    for f in formats:
-        res = f["resolution"]
-        if res not in unique or (f["filesize"] and (not unique[res]["filesize"] or f["filesize"] > unique[res]["filesize"])):
-            unique[res] = f
+async def download_video(url, format_id, output_path):
+    command = [\'yt-dlp\', \'-f\', format_id, \'-o\', output_path, url]
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        logging.error(f"yt-dlp download failed: {stderr.decode()}")
+        return False
+    return True
 
-    return list(unique.values()), info.get("title", "video")
-
-def download_media(url, format_id, output_template):
-    ydl_opts = {
-        "format": f"{format_id}+bestaudio/best",
-        "merge_output_format": "mp4",
-        "outtmpl": output_template,
-        "noplaylist": True,
-        "quiet": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-
-def get_duration(file_path):
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return float(result.stdout)
-
-def split_video(input_path, duration):
-    """Разбивает видео на части менее 50МБ"""
-    file_size = os.path.getsize(input_path)
-    num_parts = math.ceil(file_size / MAX_FILE_SIZE)
-    part_duration = duration / num_parts
-    
-    base_name = os.path.splitext(input_path)[0]
+async def split_video(input_path, output_prefix, max_size_bytes):
+    logging.info(f"Начинаю разделение видео {input_path} на части по {max_size_bytes / (1024*1024):.2f} МБ.")
     parts = []
-    
-    for i in range(num_parts):
-        start_time = i * part_duration
-        output_part = f"{base_name}_part{i+1}.mp4"
-        cmd = [
-            "ffmpeg", "-y", "-ss", str(start_time), "-t", str(part_duration),
-            "-i", input_path, "-c", "copy", "-map", "0", output_part
+    segment_duration = 60  # Начальная длительность сегмента в секундах
+    probe_command = [\'ffprobe\', \'-v\', \'error\', \'-show_entries\', \'format=duration\', \'-of\', \'default=noprint_wrappers=1:nokey=1\', input_path]
+    try:
+        duration_str = subprocess.check_output(probe_command, text=True).strip()
+        total_duration = float(duration_str)
+    except (subprocess.CalledProcessError, ValueError) as e:
+        logging.error(f"Не удалось получить длительность видео: {e}")
+        total_duration = 3600 # Предполагаем 1 час, если не удалось получить
+
+    # Оценим битрейт, чтобы понять, сколько секунд в 48 МБ
+    file_size = os.path.getsize(input_path)
+    estimated_bitrate = (file_size * 8) / total_duration if total_duration > 0 else 0
+    if estimated_bitrate > 0:
+        segment_duration = (max_size_bytes * 8) / estimated_bitrate
+        segment_duration = max(30, min(segment_duration, 600)) # От 30 секунд до 10 минут
+
+    current_time = 0
+    part_num = 0
+    while current_time < total_duration:
+        part_num += 1
+        part_output_path = f"{output_prefix}_part{part_num}.mp4"
+        command = [
+            \'ffmpeg\',
+            \'-i\', input_path,
+            \'-ss\', str(current_time),
+            \'-t\', str(segment_duration),
+            \'-c\', \'copy\',
+            \'-map\', \'0\',
+            \'-avoid_negative_ts\', \'make_zero\',
+            part_output_path
         ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        parts.append(output_part)
-    
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            logging.error(f"Ошибка при создании части {part_num}: {stderr.decode()}")
+            # Если ошибка, попробуем перекодировать, если это не первая попытка
+            if \'-c copy\' in command:
+                logging.warning("Попытка перекодирования сегмента из-за ошибки \'copy\'.")
+                command = [
+                    \'ffmpeg\',
+                    \'-i\', input_path,
+                    \'-ss\', str(current_time),
+                    \'-t\', str(segment_duration),
+                    \'-c:v\', \'libx264\',
+                    \'-preset\', \'fast\',
+                    \'-crf\', \'28\',
+                    \'-c:a\', \'aac\',
+                    \'-b:a\', \'128k\',
+                    \'-map\', \'0\',
+                    \'-avoid_negative_ts\', \'make_zero\',
+                    part_output_path
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, stderr = await process.communicate()
+                if process.returncode != 0:
+                    logging.error(f"Повторная ошибка при создании части {part_num} с перекодированием: {stderr.decode()}")
+                    break # Выходим, если не удалось даже с перекодированием
+
+        if os.path.exists(part_output_path) and os.path.getsize(part_output_path) > 0:
+            parts.append(part_output_path)
+            current_time += segment_duration
+        else:
+            logging.error(f"Часть {part_num} не была создана или пуста. Завершаю разделение.")
+            break
+
+    logging.info(f"Видео разделено на {len(parts)} частей.")
     return parts
 
-@dp.message(F.text == '/start')
-async def send_welcome(message: Message):
+async def convert_to_mp3(input_path, output_path):
+    command = [\'ffmpeg\', \'-i\', input_path, \'-vn\', \'-ab\', \'128k\', \'-ar\', \'44100\', \'-y\', output_path]
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        logging.error(f"FFmpeg MP3 conversion failed: {stderr.decode()}")
+        return False
+    return True
+
+# --- Обработчики команд ---
+
+@dp.message(CommandStart())
+async def command_start_handler(message: Message) -> None:
     await message.answer(
-        "Привет! Я бот для скачивания видео с YouTube, TikTok, RuTube и VK. \n\n" +
-        "Просто отправь мне ссылку на видео, и я предложу доступные качества. \n\n" +
-        "**Важно:** Если видео очень большое (больше 50 МБ), я автоматически разделю его на несколько частей, чтобы сохранить качество и обойти ограничения Telegram. Не пугайся, это нормально! 😉",
-        parse_mode="Markdown"
+        f"Привет, {message.from_user.full_name}! 👋\n\n"\
+        "Я бот для скачивания видео с YouTube, TikTok, RuTube и ВКонтакте. "\
+        "Просто отправь мне ссылку на видео, и я предложу варианты для скачивания.\n\n"\
+        "*Важно:* Если видео очень большое (больше 50 МБ), я отправлю его несколькими частями, "\
+        "чтобы сохранить качество и обойти ограничения Telegram. "\
+        "Это нормально, просто скачивай их по порядку! 😉"
     )
 
-@dp.message(F.text)
-async def handle_link(message: Message):
-    url = message.text.strip()
-    if not url.startswith("http"):
-        await message.answer("Пришли ссылку 🙂")
+@dp.message()
+async def handle_message(message: types.Message):
+    url_pattern = r\'https?://[^\s]+\'
+    urls = re.findall(url_pattern, message.text)
+
+    if not urls:
+        await message.reply("Пожалуйста, отправьте мне ссылку на видео.")
         return
 
-    msg = await message.answer("🔎 Анализирую ссылку...")
+    url = urls[0]
+    await message.reply("Получил ссылку, обрабатываю... Это может занять некоторое время.")
+
     try:
-        formats, title = get_video_info(url)
-        if not formats:
-            await msg.edit_text("❌ Не удалось найти подходящие форматы видео.")
+        info = get_video_info(url)
+        if not info:
+            await message.reply("Не удалось получить информацию о видео. Возможно, ссылка неверна или видео недоступно.")
             return
 
-        key = str(uuid.uuid4())[:8]
-        user_links[key] = {"url": url, "title": title}
+        formats = get_available_formats(info)
+        if not formats:
+            await message.reply("Не найдено доступных форматов для скачивания.")
+            return
 
-        buttons = []
-        # Сортируем по высоте (разрешению)
-        sorted_formats = sorted(formats, key=lambda x: int(x["resolution"][:-1]) if x["resolution"][:-1].isdigit() else 0, reverse=True)
-        
-        for f in sorted_formats:
-            size_str = f" (~{round(f["filesize"]/1024/1024)}MB)" if f["filesize"] else ""
-            buttons.append([InlineKeyboardButton(
-                text=f"{f["resolution"]}{size_str}",
-                callback_data=f"dl|{key}|{f["format_id"]}"
-            )])
-        
-        buttons.append([InlineKeyboardButton(text="🎵 Только Аудио (MP3)", callback_data=f"audio|{key}")])
-        
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await msg.edit_text(f"🎬 **{title}**\n\nВыберите качество для скачивания:\n\n" +
-                            "_Если видео большое, оно будет отправлено частями для сохранения качества._", reply_markup=keyboard, parse_mode="Markdown")
+        keyboard_buttons = []
+        for f in formats:
+            res = f[\'resolution\']
+            size_mb = f[\'filesize\'] / (1024 * 1024) if f[\'filesize\'] else 0
+            button_text = f"{res} ({size_mb:.1f} МБ)" if res != \'audio\' else f"Аудио MP3 ({size_mb:.1f} МБ)"
+            keyboard_buttons.append([types.InlineKeyboardButton(text=button_text, callback_data=f"download_{f[\'format_id\']}")])
+
+        keyboard_buttons.append([types.InlineKeyboardButton(text="Отмена", callback_data="cancel")])
+
+        reply_markup = types.InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+        # Предупреждение о разделении видео
+        if any(f[\'filesize\'] > MAX_FILE_SIZE_BYTES for f in formats if f[\'filesize\']):
+            await message.reply(
+                "*Внимание:* Некоторые выбранные форматы видео могут быть больше 50 МБ. "\
+                "Для сохранения качества я отправлю их несколькими частями. "\
+                "Просто скачивайте их по порядку!",
+                reply_markup=reply_markup
+            )
+        else:
+            await message.reply("Выберите качество для скачивания:", reply_markup=reply_markup)
 
     except Exception as e:
-        logger.error(f"Error info: {e}")
-        await msg.edit_text("❌ Ошибка при получении информации о видео. Возможно, сервис не поддерживается или ссылка недоступна.")
+        logging.error(f"Ошибка в handle_message: {e}")
+        await message.reply("Произошла непредвиденная ошибка. Попробуйте позже.")
 
-@dp.callback_query(F.data.startswith("dl|") | F.data.startswith("audio|"))
-async def process_download(callback: CallbackQuery):
-    await callback.answer()
-    data = callback.data.split("|")
-    action = data[0]
-    key = data[1]
-    
-    link_data = user_links.get(key)
-    if not link_data:
-        await callback.message.answer("❌ Сессия истекла. Отправьте ссылку снова.")
-        return
+@dp.callback_query(lambda c: c.data.startswith(\'download_\'))
+async def process_callback_download(callback_query: types.CallbackQuery):
+    await bot.answer_callback_query(callback_query.id, text="Начинаю скачивание...")
+    format_id = callback_query.data.split(\'_\')[1]
+    url = callback_query.message.reply_to_message.text # Получаем URL из исходного сообщения
 
-    url = link_data["url"]
-    title = "".join([c for c in link_data["title"] if c.isalnum() or c in (" ", ".", "_")]).strip()
-    
-    status_msg = await callback.message.answer("⏳ Начинаю загрузку...")
-    
+    message_id = callback_query.message.message_id
+    chat_id = callback_query.message.chat.id
+
     try:
-        file_id = str(uuid.uuid4())[:8]
-        if action == "dl":
-            format_id = data[2]
-            output_file = f"{DOWNLOAD_PATH}/{file_id}_{title}.mp4"
-            download_media(url, format_id, output_file)
-            
-            if not os.path.exists(output_file):
-                # Попробуем скачать в любом доступном mp4 если не вышло
-                download_media(url, "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", output_file)
+        await bot.edit_message_text("Скачиваю видео...", chat_id=chat_id, message_id=message_id)
 
-            size = os.path.getsize(output_file)
-            if size > MAX_FILE_SIZE:
-                await status_msg.edit_text("📦 Видео большое, разделяю на части для сохранения качества...")
-                duration = get_duration(output_file)
-                parts = split_video(output_file, duration)
-                
-                for i, part in enumerate(parts):
-                    await callback.message.answer_video(
-                        FSInputFile(part), 
-                        caption=f"Часть {i+1} из {len(parts)}: {link_data["title"]}"
-                    )
-                    os.remove(part)
-                os.remove(output_file)
+        info = get_video_info(url)
+        if not info:
+            await bot.edit_message_text("Не удалось получить информацию о видео.", chat_id=chat_id, message_id=message_id)
+            return
+
+        selected_format = next((f for f in get_available_formats(info) if f[\'format_id\'] == format_id), None)
+        if not selected_format:
+            await bot.edit_message_text("Выбранный формат не найден.", chat_id=chat_id, message_id=message_id)
+            return
+
+        title = info.get(\'title\', \'video\').replace(\'/\', \'_\').replace(\'\\\', \'_\')
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_filename = os.path.join(DOWNLOAD_DIR, f"{title}_{timestamp}")
+
+        if selected_format[\'resolution\'] == \'audio\':
+            temp_video_path = f"{base_filename}.mp4"
+            output_mp3_path = f"{base_filename}.mp3"
+            if not await download_video(url, format_id, temp_video_path):
+                await bot.edit_message_text("Ошибка при скачивании аудио.", chat_id=chat_id, message_id=message_id)
+                return
+            await bot.edit_message_text("Конвертирую в MP3...", chat_id=chat_id, message_id=message_id)
+            if await convert_to_mp3(temp_video_path, output_mp3_path):
+                await bot.edit_message_text("Отправляю аудио...", chat_id=chat_id, message_id=message_id)
+                await bot.send_audio(chat_id, FSInputFile(output_mp3_path), caption=title)
+                await bot.edit_message_text("Готово!", chat_id=chat_id, message_id=message_id)
             else:
-                await status_msg.edit_text("🚀 Отправляю видео...")
-                await callback.message.answer_video(FSInputFile(output_file), caption=link_data["title"])
-                os.remove(output_file)
-        
-        elif action == "audio":
-            output_file = f"{DOWNLOAD_PATH}/{file_id}_{title}.mp3"
-            ydl_opts = {
-                "format": "bestaudio/best",
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }],
-                "outtmpl": output_file.replace(".mp3", ".%(ext)s"),
-                "quiet": True,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
-            
-            # yt-dlp может добавить расширение к шаблону, проверяем реальный путь
-            real_path = output_file if os.path.exists(output_file) else output_file + ".mp3"
-            
-            await status_msg.edit_text("🚀 Отправляю аудио...")
-            await callback.message.answer_audio(FSInputFile(real_path), caption=link_data["title"])
-            if os.path.exists(real_path): os.remove(real_path)
+                await bot.edit_message_text("Ошибка при конвертации в MP3.", chat_id=chat_id, message_id=message_id)
+            # Очистка временных файлов
+            if os.path.exists(temp_video_path): os.remove(temp_video_path)
+            if os.path.exists(output_mp3_path): os.remove(output_mp3_path)
 
-        await status_msg.delete()
+        else:
+            output_video_path = f"{base_filename}.mp4"
+            if not await download_video(url, format_id, output_video_path):
+                await bot.edit_message_text("Ошибка при скачивании видео.", chat_id=chat_id, message_id=message_id)
+                return
+
+            file_size = os.path.getsize(output_video_path)
+
+            if file_size > MAX_FILE_SIZE_BYTES:
+                await bot.edit_message_text("Видео слишком большое, отправляю частями...", chat_id=chat_id, message_id=message_id)
+                video_parts = await split_video(output_video_path, base_filename, MAX_FILE_SIZE_BYTES)
+                if video_parts:
+                    for i, part_path in enumerate(video_parts):
+                        await bot.send_video(chat_id, FSInputFile(part_path), caption=f"{title} (Часть {i+1}/{len(video_parts)})")
+                        # Небольшая задержка между отправками, чтобы не перегружать Telegram API
+                        await asyncio.sleep(1)
+                    await bot.edit_message_text("Все части отправлены!", chat_id=chat_id, message_id=message_id)
+                else:
+                    await bot.edit_message_text("Не удалось разделить видео на части.", chat_id=chat_id, message_id=message_id)
+            else:
+                await bot.edit_message_text("Отправляю видео...", chat_id=chat_id, message_id=message_id)
+                await bot.send_video(chat_id, FSInputFile(output_video_path), caption=title)
+                await bot.edit_message_text("Готово!", chat_id=chat_id, message_id=message_id)
+
+            # Очистка временных файлов
+            if os.path.exists(output_video_path): os.remove(output_video_path)
+            for part_path in video_parts if \'video_parts\' in locals() else []:
+                if os.path.exists(part_path): os.remove(part_path)
 
     except Exception as e:
-        logger.error(f"Download error: {e}")
-        await status_msg.edit_text(f"❌ Произошла ошибка при скачивании: {str(e)[:100]}")
+        logging.error(f"Ошибка в process_callback_download: {e}")
+        await bot.edit_message_text("Произошла непредвиденная ошибка при скачивании/отправке.", chat_id=chat_id, message_id=message_id)
 
-async def main():
-    logger.info("Бот запущен...")
+@dp.callback_query(lambda c: c.data == \'cancel\')
+async def process_callback_cancel(callback_query: types.CallbackQuery):
+    await bot.answer_callback_query(callback_query.id, text="Отменено.")
+    await bot.edit_message_text("Скачивание отменено.", chat_id=callback_query.message.chat.id, message_id=callback_query.message.message_id)
+
+
+async def main() -> None:
+    # Запускаем Flask в отдельном потоке
+    import threading
+    flask_thread = threading.Thread(target=run_flask)
+    flask_thread.start()
+
+    # Запускаем бота
     await dp.start_polling(bot)
 
+
 if __name__ == "__main__":
+    import json # Импортируем здесь, чтобы избежать циклической зависимости с Flask
     asyncio.run(main())
